@@ -1,5 +1,8 @@
+import asyncio
 import logging
 from datetime import timedelta
+
+import aiohttp
 from homeassistant.helpers.entity import EntityCategory
 from homeassistant.util import dt as dt_util
 
@@ -27,6 +30,11 @@ from .const import DOMAIN
 
 _LOGGER = logging.getLogger(__name__)
 
+# How often /configuration, /han and /meter/id are refreshed (they change rarely)
+SLOW_REFRESH_SECONDS = 60
+# Consecutive failed polls tolerated before entities become unavailable
+MAX_CONSECUTIVE_FAILURES = 3
+
 async def async_setup_entry(hass, entry, async_add_entities):
     # Set all the sensors
     host = entry.data[CONF_HOST]
@@ -43,37 +51,70 @@ async def async_setup_entry(hass, entry, async_add_entities):
         _LOGGER.warning("Laitetietojen haku epäonnistui alustuksessa: %s", err)
 
     # 2. Cordinator retrieves data from different endpoints
+    #
+    # The HAN reader is a small embedded HTTP server. Reusing keep-alive
+    # connections from HA's shared session occasionally hits a socket the
+    # reader has already dropped, and the request then hangs until the
+    # timeout fires (asyncio.TimeoutError, whose str() is empty). Every
+    # request therefore sends "Connection: close" and gets its own timeout;
+    # a failed request is retried once, and only repeated failures mark the
+    # entities unavailable.
+    req_timeout = aiohttp.ClientTimeout(total=4, sock_connect=3)
+    req_headers = {"Connection": "close"}
+    slow_interval = timedelta(seconds=SLOW_REFRESH_SECONDS)
+    state = {"slow_at": None, "fails": 0, "last": {}}
+
+    async def _get_json(path, retries=1):
+        url = f"http://{host}{path}"
+        for attempt in range(retries + 1):
+            try:
+                async with session.get(
+                    url, ssl=False, timeout=req_timeout, headers=req_headers
+                ) as resp:
+                    resp.raise_for_status()
+                    return await resp.json(content_type=None)
+            except (asyncio.TimeoutError, aiohttp.ClientError) as err:
+                if attempt >= retries:
+                    raise
+                _LOGGER.debug("%s epäonnistui (%r), yritetään uudelleen", path, err)
+                await asyncio.sleep(0.3)
+
     async def async_update_data():
-        combined_data = {}
         try:
-            async with async_timeout.timeout(10):
-                # Mittaukset
-                r_meter = await session.get(f"http://{host}/meter", ssl=False)
-                combined_data["realtime"] = await r_meter.json()
+            data = dict(state["last"])
+            # Mittaukset: joka kierroksella
+            data["realtime"] = await _get_json("/meter")
 
-                # Konfiguraatio
-                r_conf = await session.get(f"http://{host}/configuration", ssl=False)
-                combined_data["config"] = await r_conf.json()
-
-                # Status
-                r_han = await session.get(f"http://{host}/han", ssl=False)
-                combined_data["status"] = await r_han.json()
-
-                # Sähkömittarin identity (muuttuu harvoin)
+            # Konfiguraatio, status ja mittarin identity muuttuvat harvoin
+            now = dt_util.utcnow()
+            if state["slow_at"] is None or now - state["slow_at"] >= slow_interval:
+                for key, path in (("config", "/configuration"), ("status", "/han")):
+                    try:
+                        data[key] = await _get_json(path)
+                    except (asyncio.TimeoutError, aiohttp.ClientError) as err:
+                        _LOGGER.debug("%s epäonnistui: %r", path, err)
+                        data.setdefault(key, {})
                 try:
-                    r_meter_id = await session.get(f"http://{host}/meter/id", ssl=False)
-                    if r_meter_id.status == 200:
-                        combined_data["meter_id"] = await r_meter_id.json()
-                    else:
-                        combined_data["meter_id"] = {}
-                except Exception as err:
-                    _LOGGER.debug("Mittarin identity-haku epäonnistui: %s", err)
-                    combined_data["meter_id"] = {}
+                    data["meter_id"] = await _get_json("/meter/id", retries=0)
+                except (asyncio.TimeoutError, aiohttp.ClientError) as err:
+                    _LOGGER.debug("Mittarin identity-haku epäonnistui: %r", err)
+                    data.setdefault("meter_id", {})
+                state["slow_at"] = now
 
-                return combined_data
-        except Exception as err:
-            _LOGGER.error("Datan haku epäonnistui: %s", err)
-            raise UpdateFailed(f"Yhteysvirhe laitteeseen: {err}")
+            state["fails"] = 0
+            state["last"] = data
+            return data
+        except (asyncio.TimeoutError, aiohttp.ClientError, ValueError) as err:
+            state["fails"] += 1
+            reason = f"{type(err).__name__}: {err}".rstrip(": ")
+            if state["fails"] < MAX_CONSECUTIVE_FAILURES and state["last"]:
+                _LOGGER.debug(
+                    "Datan haku epäonnistui (%s), %s/%s – käytetään edellistä arvoa",
+                    reason, state["fails"], MAX_CONSECUTIVE_FAILURES,
+                )
+                return state["last"]
+            _LOGGER.warning("Datan haku epäonnistui: %s", reason)
+            raise UpdateFailed(f"Yhteysvirhe laitteeseen: {reason}") from err
 
     scan_interval = entry.options.get("update_interval", 5)
 
