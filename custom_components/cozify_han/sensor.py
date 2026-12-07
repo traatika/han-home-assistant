@@ -27,6 +27,11 @@ from .const import DOMAIN
 
 _LOGGER = logging.getLogger(__name__)
 
+# The HAN reader drops idle keep-alive connections without the client noticing;
+# reusing such a socket makes the request hang until the timeout. Ask for a new
+# connection on every request instead.
+NO_KEEPALIVE = {"Connection": "close"}
+
 async def async_setup_entry(hass, entry, async_add_entities):
     # Set all the sensors
     host = entry.data[CONF_HOST]
@@ -48,20 +53,20 @@ async def async_setup_entry(hass, entry, async_add_entities):
         try:
             async with async_timeout.timeout(10):
                 # Mittaukset
-                r_meter = await session.get(f"http://{host}/meter", ssl=False)
+                r_meter = await session.get(f"http://{host}/meter", ssl=False, headers=NO_KEEPALIVE)
                 combined_data["realtime"] = await r_meter.json()
 
                 # Konfiguraatio
-                r_conf = await session.get(f"http://{host}/configuration", ssl=False)
+                r_conf = await session.get(f"http://{host}/configuration", ssl=False, headers=NO_KEEPALIVE)
                 combined_data["config"] = await r_conf.json()
 
                 # Status
-                r_han = await session.get(f"http://{host}/han", ssl=False)
+                r_han = await session.get(f"http://{host}/han", ssl=False, headers=NO_KEEPALIVE)
                 combined_data["status"] = await r_han.json()
 
                 # Sähkömittarin identity (muuttuu harvoin)
                 try:
-                    r_meter_id = await session.get(f"http://{host}/meter/id", ssl=False)
+                    r_meter_id = await session.get(f"http://{host}/meter/id", ssl=False, headers=NO_KEEPALIVE)
                     if r_meter_id.status == 200:
                         combined_data["meter_id"] = await r_meter_id.json()
                     else:
